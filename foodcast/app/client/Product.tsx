@@ -139,6 +139,7 @@ export default function Product({
     setIsAnalyzing(true);
     try {
       const news = await fetchNews(3); // Get 3 latest news
+      if (selection !== activeAnalysis.current) return;
       const newsContext = news.map(n => `- ${n.title}: ${n.excerpt}`).join("\n");
 
       const response = await fetch("/api/analyze", {
@@ -164,7 +165,7 @@ export default function Product({
     } catch (error) {
       console.error("Error generating analysis:", error);
     } finally {
-      setIsAnalyzing(false);
+      if (selection === activeAnalysis.current) setIsAnalyzing(false);
     }
   };
 
