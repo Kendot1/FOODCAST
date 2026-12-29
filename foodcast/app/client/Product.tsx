@@ -1,5 +1,5 @@
 "use client";
-import { use, useMemo, useState, useRef, useEffect } from "react";
+import { use, useMemo, useState, useRef, useEffect, useLayoutEffect } from "react";
 import Link from "next/link";
 import ForecastConfidenceBadge from "../components/ForecastConfidenceBadge";
 import { ROLLING_CONTRACT } from "../lib/rolling-periods";
@@ -128,18 +128,24 @@ export default function Product({
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [aiReasoning, setAiReasoning] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisStateEvidenceKey, setAnalysisStateEvidenceKey] = useState<string | null>(null);
 
   // Fetch AI Reasoning manually on button click to save tokens
   const activeAnalysis = useRef(0);
+  const committedAnalysisEvidenceKey = useRef<string | null>(null);
   const generateAnalysis = async () => {
     if (!product || historicalPreview || researchMode) return;
     const analysisPrice = displayedForecasts[0]?.predicted_price;
-    if (analysisPrice == null || !Number.isFinite(analysisPrice)) return;
+    if (analysisPrice == null || !Number.isFinite(analysisPrice) || analysisPrice <= 0) return;
+    if (analysisEvidenceKey == null || committedAnalysisEvidenceKey.current !== analysisEvidenceKey) return;
     const selection = ++activeAnalysis.current;
+    const isCurrentAnalysis = () => selection === activeAnalysis.current
+      && committedAnalysisEvidenceKey.current === analysisEvidenceKey;
+    setAnalysisStateEvidenceKey(analysisEvidenceKey);
     setIsAnalyzing(true);
     try {
       const news = await fetchNews(3); // Get 3 latest news
-      if (selection !== activeAnalysis.current) return;
+      if (!isCurrentAnalysis()) return;
       const newsContext = news.map(n => `- ${n.title}: ${n.excerpt}`).join("\n");
 
       const response = await fetch("/api/analyze", {
@@ -156,7 +162,7 @@ export default function Product({
 
       if (response.ok) {
         const data = await response.json();
-        if (data.reasoning && selection === activeAnalysis.current) {
+        if (data.reasoning && isCurrentAnalysis()) {
           setAiReasoning(data.reasoning);
         }
       } else {
@@ -165,7 +171,7 @@ export default function Product({
     } catch (error) {
       console.error("Error generating analysis:", error);
     } finally {
-      if (selection === activeAnalysis.current) setIsAnalyzing(false);
+      if (isCurrentAnalysis()) setIsAnalyzing(false);
     }
   };
 
@@ -281,7 +287,6 @@ export default function Product({
     window.addEventListener("popstate", syncSelection);
     return () => window.removeEventListener("popstate", syncSelection);
   }, [localResearchEnabled, encryptedId]);
-  useEffect(() => { activeAnalysis.current += 1; setIsAnalyzing(false); setAiReasoning(null); setExpandedDate(null); }, [id, researchMode, chartPeriod]);
   // Carry an explicit selector choice through every product link, including cards.
   const preserveModelNavigation = (event: React.MouseEvent<HTMLElement>) => {
     if (!localResearchEnabled) return;
@@ -404,6 +409,41 @@ export default function Product({
       return { ...forecast, reasoning };
     });
   }, [product, analysisHorizon, language, researchMode, freshHybrid, useExperimental, researchResult, researchObservedAnchor]);
+
+  // In-flight analysis and displayed state belong to the exact selected evidence,
+  // not merely the product ID and horizon; a same-horizon refresh can retire it.
+  const analysisSelectedForecast = displayedForecasts[0];
+  const analysisSelectedPrice = analysisSelectedForecast?.predicted_price;
+  // A daily-average row comes from the matching fresh result, not the
+  // incumbent product metadata. Bind its actual producer vintage too.
+  const analysisFreshProvenance = dailyAverageMode && product
+    && researchResult?.productId === product.id && researchResult.vintage === "fresh"
+    ? [researchResult.model_run ?? null, researchResult.model_origin ?? null,
+        researchResult.forecast_origin ?? null, researchResult.contract ?? null, researchResult.source ?? null]
+    : null;
+  const analysisEvidenceKey = !product || historicalPreview || researchMode
+    || analysisSelectedPrice == null || !Number.isFinite(analysisSelectedPrice) || analysisSelectedPrice <= 0
+    ? null
+    : JSON.stringify([id, product.id, product.name, product.variant, product.currentPrice,
+        product.forecastModelRunId ?? null, product.forecastOriginDate ?? null, product.lastActualDate ?? null,
+        chartPeriod, dailyAverageMode, researchOrigin ?? null, analysisFreshProvenance, language,
+        analysisSelectedForecast?.date ?? null, analysisSelectedForecast?.periodLabel ?? null,
+        analysisSelectedPrice, analysisSelectedForecast?.reasoning ?? null]);
+
+  // Retire the previous key at commit before asynchronous work can resume.
+  // The render also checks its state key so unavailable evidence wins immediately.
+  useLayoutEffect(() => {
+    activeAnalysis.current += 1;
+    committedAnalysisEvidenceKey.current = analysisEvidenceKey;
+    setAnalysisStateEvidenceKey(null);
+    setIsAnalyzing(false);
+    setAiReasoning(null);
+    setExpandedDate(null);
+    return () => {
+      committedAnalysisEvidenceKey.current = null;
+      activeAnalysis.current += 1;
+    };
+  }, [id, researchMode, chartPeriod, analysisEvidenceKey]);
 
   /* ─── Slider Logic (Predict style) ──────────── */
   const sliderRef = useRef<HTMLDivElement>(null);
@@ -589,6 +629,19 @@ export default function Product({
     && outlookForecastPrice != null && Number.isFinite(outlookForecastPrice)
     ? ((outlookForecastPrice - product.currentPrice) / product.currentPrice) * 100
     : null;
+  // Match the reasoning card to the exact first row of the selected period.
+  const marketReasoningForecast = displayedForecasts[0];
+  const marketReasoningPrice = marketReasoningForecast?.predicted_price;
+  const marketReasoningAvailable = marketReasoningPrice != null
+    && Number.isFinite(marketReasoningPrice) && marketReasoningPrice > 0;
+  const marketReasoningText = marketReasoningAvailable
+    ? (marketReasoningForecast?.reasoning?.trim() || `${t("predictedPrice")}: ₱${marketReasoningPrice.toFixed(2)}`)
+    : t("forecastPeriodUnavailable");
+  const marketReasoningCanGenerate = marketReasoningAvailable && !historicalPreview && !researchMode;
+  const marketReasoningDisplayCurrent = marketReasoningCanGenerate && analysisEvidenceKey != null
+    && analysisStateEvidenceKey === analysisEvidenceKey;
+  const marketReasoningLoading = marketReasoningDisplayCurrent && isAnalyzing;
+  const marketReasoningResult = marketReasoningDisplayCurrent ? aiReasoning : null;
   // Movements within one percent are presented as a stable outlook.
   const outlookIsRising = outlookChangePercent != null && outlookChangePercent > 1;
   const outlookIsFalling = outlookChangePercent != null && outlookChangePercent < -1;
@@ -1113,26 +1166,25 @@ export default function Product({
                           {t("marketReasoning")}
                         </h3>
                         <div className="bg-gray-50 rounded-2xl p-6 border border-gray-100 h-full relative">
-                          {isAnalyzing ? (
+                          {marketReasoningLoading ? (
                             <div className="flex flex-col items-center justify-center h-full gap-3 opacity-50 min-h-[120px]">
                               <div className="w-6 h-6 border-2 border-accent border-t-transparent rounded-full animate-spin" />
                               <span className="text-xs font-medium text-gray-500">{t("aiAnalyzing")}</span>
                             </div>
-                          ) : aiReasoning ? (
+                          ) : marketReasoningResult ? (
                             <p className="text-sm text-gray-600 leading-relaxed text-justify animate-in fade-in duration-500">
-                              {aiReasoning}
+                              {marketReasoningResult}
                             </p>
                           ) : (
                             <div className="flex flex-col h-full gap-4 relative min-h-[120px]">
-                              <p className="text-sm text-gray-600 leading-relaxed text-justify">
-                                {t("aiFallbackIntro")} <span className="font-bold">{product.variant && product.variant !== "Standard" ? `${t(product.name)} (${product.variant})` : t(product.name)}</span> {t("showsA")}
-                                <span className="font-bold">{(outlookForecastPrice ?? product.predictedPrice) >= product.currentPrice ? t("strongUpward") : t("moderateDownward")}</span> {t("trend")}
-                                {(outlookForecastPrice ?? product.predictedPrice) >= product.currentPrice ? t("supplyConstraints") : t("inflowHarvests")}
+                              <p data-testid="market-reasoning-summary" className="text-sm text-gray-600 leading-relaxed text-justify">
+                                {marketReasoningText}
                               </p>
 
                               <button
                                 onClick={generateAnalysis}
-                                className="mt-auto w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-primary-50 text-primary-800 font-bold text-xs rounded-xl border border-primary-100 hover:bg-primary-100 transition-colors"
+                                disabled={!marketReasoningCanGenerate}
+                                className="mt-auto w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-primary-50 text-primary-800 font-bold text-xs rounded-xl border border-primary-100 hover:bg-primary-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               >
 
                                 {t("generateAnalysis")}
