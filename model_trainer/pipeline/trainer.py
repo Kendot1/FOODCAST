@@ -9,6 +9,7 @@ import pandas as pd
 
 from config.settings import get_settings
 from data.fetcher import DataFetcher
+from data.fingerprint import source_fingerprint, same_source_fingerprint
 from data.preprocessor import DataPreprocessor, SERIES_KEY, source_date
 from features.builder import CausalFeatureState, FEATURE_COLUMNS, FeatureBuilder, usable_targets
 from models.ensemble import EnsembleModel
@@ -84,6 +85,7 @@ class TrainingPipeline:
         if not run_dir.is_dir():
             raise FileNotFoundError(run_id)
         clean = self.preprocessor.validate(raw)
+        fingerprint = self._fingerprint(raw, clean)
         train, validation, test = self.preprocessor.split_three(
             clean, self.cfg.validation_size, self.cfg.test_size)
         split = {"train": self._partition_bounds(train),
@@ -109,6 +111,7 @@ class TrainingPipeline:
         return self._finish_candidate(
             raw, clean, featured, train, validation, test, split, run_dir,
             builder, lgbm, lstm, lgbm_metrics, relative_lstm_metrics, activate,
+            data_fingerprint=fingerprint,
             base_model_scope='unknown_for_resumed_base_models')
 
     def recalibrate_candidate(self, run_id, activate=False):
@@ -161,7 +164,7 @@ class TrainingPipeline:
         if active_path is not None:
             active = json.loads((active_path / 'metadata.json').read_text(encoding='utf-8'))
             comparable = (
-                active.get('data_fingerprint') == metadata.get('data_fingerprint')
+                same_source_fingerprint(active.get('data_fingerprint'), metadata.get('data_fingerprint'))
                 and active.get('split') == metadata.get('split')
                 and active.get('metrics', {}).get('evaluation_stride_days')
                 == metadata.get('metrics', {}).get('evaluation_stride_days')
@@ -325,12 +328,9 @@ class TrainingPipeline:
         }
 
     @staticmethod
-    def _fingerprint(raw):
-        columns = [c for c in SERIES_KEY + ["report_date", "price_index", "source_pdf"]
-                   if c in raw.columns]
-        stable = raw[columns].astype(str).sort_values(columns).reset_index(drop=True)
-        values = pd.util.hash_pandas_object(stable, index=False).to_numpy().tobytes()
-        return hashlib.sha256(values).hexdigest()
+    def _fingerprint(raw, clean=None):
+        validated = DataPreprocessor().validate(raw) if clean is None else clean
+        return source_fingerprint(raw, SERIES_KEY, validated)
 
     @staticmethod
     def _evaluation_origins(start, end, horizon_days, stride_days):
@@ -742,7 +742,7 @@ class TrainingPipeline:
         metadata = json.loads((active_dir / "metadata.json").read_text(encoding="utf-8"))
         active_stride = metadata.get("metrics", {}).get("evaluation_stride_days")
         if (source_availability_cutoffs is None
-                and metadata.get("data_fingerprint") == fingerprint
+                and same_source_fingerprint(metadata.get("data_fingerprint"), fingerprint)
                 and metadata.get("split") == _jsonable(split)
                 and active_stride == self.cfg.evaluation_stride
                 and metadata.get("metrics", {}).get("evaluation_origin_policy")
@@ -806,6 +806,7 @@ class TrainingPipeline:
         self._training_availability_mode = (
             "source_as_of" if strict_sources else "report_date_causal")
         clean = self.preprocessor.validate(raw)
+        fingerprint = self._fingerprint(raw, clean)
         train, validation, test = self.preprocessor.split_three(
             clean, self.cfg.validation_size, self.cfg.test_size)
         tuning_partition = self._tuning_partition(validation)
@@ -883,6 +884,7 @@ class TrainingPipeline:
         return self._finish_candidate(
             raw, clean, featured, train, validation, test, split, run_dir,
             builder, lgbm, lstm, lgbm_metrics, relative_lstm_metrics, activate,
+            data_fingerprint=fingerprint,
             fit_source_cutoff=fit_source_cutoff,
             source_availability_cutoffs=source_availability_cutoffs,
             training_feature_audit=feature_audit,
@@ -934,7 +936,7 @@ class TrainingPipeline:
 
     def _finish_candidate(self, raw, clean, featured, train, validation, test,
                           split, run_dir, builder, lgbm, lstm, lgbm_metrics,
-                          relative_lstm_metrics, activate,
+                          relative_lstm_metrics, activate, data_fingerprint,
                           base_model_scope='calibration_excluded_from_early_stopping',
                           fit_source_cutoff=None, source_availability_cutoffs=None,
                           training_feature_audit=None, label_filtering_applied=False):
@@ -1023,7 +1025,7 @@ class TrainingPipeline:
                 training_source_audit["point_in_time_training_verified"]),
             "trained_at": datetime.now(timezone.utc).isoformat(),
         }
-        fingerprint = self._fingerprint(raw)
+        fingerprint = data_fingerprint
         champion = self._active_champion_metrics(
             clean, test, fingerprint, split,
             source_availability_cutoffs=source_availability_cutoffs)

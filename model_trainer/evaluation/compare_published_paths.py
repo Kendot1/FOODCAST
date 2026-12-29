@@ -176,7 +176,8 @@ def compare(candidate_run, snapshot, output, partition_name="validation"):
     candidate_meta = json.loads((candidate_run / "metadata.json").read_text(encoding="utf-8"))
     raw = pd.DataFrame(json.loads(snapshot.read_text(encoding="utf-8")))
     pipeline = TrainingPipeline()
-    fingerprint = pipeline._fingerprint(raw)
+    clean = pipeline.preprocessor.validate(raw)
+    fingerprint = pipeline._fingerprint(raw, clean)
     if fingerprint != candidate_meta.get("data_fingerprint"):
         raise ValueError("Snapshot fingerprint does not match candidate provenance")
 
@@ -189,7 +190,6 @@ def compare(candidate_run, snapshot, output, partition_name="validation"):
     if active_meta.get("data_fingerprint") != fingerprint:
         raise ValueError("Active and candidate bundles have different source snapshots")
 
-    clean = pipeline.preprocessor.validate(raw)
     partitions = _partitions_from_metadata(clean, candidate_meta.get("split", {}), pipeline)
     if partition_name not in {"validation", "test"}:
         raise ValueError("Only chronological validation or development test can be compared")
