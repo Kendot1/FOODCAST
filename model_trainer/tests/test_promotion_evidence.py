@@ -13,6 +13,7 @@ from evaluation.promotion import (
     COMPONENTS, digest, validation_comparison, verify_promotion_evidence,
 )
 from models.model_store import ModelStore, REQUIRED_FILES
+from data.unit_policy import UNIT_POLICY_ID, SOURCE_FINGERPRINT_PREFIX
 
 
 class PromotionEvidenceTests(unittest.TestCase):
@@ -24,7 +25,18 @@ class PromotionEvidenceTests(unittest.TestCase):
         self.run = self.store.begin_run()
         for name in REQUIRED_FILES - {"metadata.json"}:
             (self.run / name).write_text("synthetic model fixture")
-        self.store.finalize(self.run, {}, {}, "synthetic", activate=False)
+        unit_audit = {
+            'policy_id': UNIT_POLICY_ID, 'raw_rows': 1, 'structurally_invalid_rows': 0,
+            'structurally_valid_rows': 1, 'structurally_valid_observed_rows': 1,
+            'structurally_valid_nonobserved_rows': 0, 'unit_held_rows': 0,
+            'unit_held_observed_rows': 0, 'unit_held_nonobserved_rows': 0,
+            'eligible_raw_rows': 1, 'eligible_observed_raw_rows': 1,
+            'eligible_nonobserved_raw_rows': 0, 'canonical_observed_rows': 1,
+            'identical_observed_duplicates_collapsed': 0, 'daily_panel_rows': 1,
+            'nonobserved_input_price_rows': 0, 'unit_held_reasons': {},
+        }
+        self.store.finalize(self.run, {"source_data":{"origin_calendar_policy":"eligible-prefix-serving-grid-v1","unit_eligibility":unit_audit}}, {},
+                            SOURCE_FINGERPRINT_PREFIX+"a"*64, activate=False)
         metadata = self.read(self.run / "metadata.json")
         metadata["created_at"] = "2024-12-01T00:00:00+00:00"
         self.write(self.run / "metadata.json", metadata)
@@ -97,6 +109,14 @@ class PromotionEvidenceTests(unittest.TestCase):
         self.store.activate(self.run.name, evidence_dir=self.evidence)
         self.assertEqual(self.store.active_path(), self.run)
         self.assertEqual(self.read(self.store.manifest)["promotion_evidence"]["contract_sha256"], digest(self.evidence / "contract.json"))
+
+    def test_legacy_unit_policy_cannot_activate_even_with_evidence(self):
+        metadata = self.read(self.run / "metadata.json")
+        metadata["data_fingerprint"] = "price-source-v2.1:" + "a" * 64
+        self.write(self.run / "metadata.json", metadata)
+        with self.assertRaisesRegex(ValueError, "explicit-row unit policy"):
+            self.store.activate(self.run.name, evidence_dir=self.evidence)
+        self.assertFalse(self.store.manifest.exists())
 
     def test_no_evidence_cannot_activate_finalize_or_rollback(self):
         for action in (lambda: self.store.activate(self.run.name), lambda: self.store.rollback(self.run.name),

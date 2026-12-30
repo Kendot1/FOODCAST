@@ -88,7 +88,7 @@ class CausalPipelineTests(unittest.TestCase):
         self.assertEqual(len(paths), 4)
         self.assertIn("report_date_availability_by_origin", paths.attrs)
         self.assertIn(50.0, predictions.actual.tolist())
-        self.assertFalse(engine.assert_no_precomputed_features)
+        self.assertTrue(engine.assert_no_precomputed_features)
 
     def test_source_as_of_replay_uses_category_peer_returns(self):
         dates = pd.date_range("2026-10-01", periods=4)
@@ -118,8 +118,9 @@ class CausalPipelineTests(unittest.TestCase):
 
             def _prepare(self, history, featured_history, market_history):
                 origin = pd.Timestamp(history.report_date.iloc[-1])
-                first_forecast = featured_history.loc[
-                    featured_history.report_date.eq(origin + pd.Timedelta(days=1))]
+                assert featured_history is None
+                first_forecast = CausalFeatureState(history, self.builder.encoder).row(
+                    origin + pd.Timedelta(days=1), market_history)
                 self.category_lags.append(float(
                     first_forecast.category_return_lag_1d.iloc[-1]))
                 return {"anchor": float(history.price_index.iloc[-1]), "origin": origin}

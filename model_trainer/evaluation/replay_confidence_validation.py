@@ -81,6 +81,8 @@ def _score(rows):
 def replay(bundle, snapshot, output, stride_days=7):
     bundle, snapshot, output = Path(bundle), Path(snapshot), Path(output)
     metadata = json.loads((bundle / "metadata.json").read_text(encoding="utf-8"))
+    from data.unit_policy import require_current_unit_bundle
+    require_current_unit_bundle(metadata)
     ensemble_meta = json.loads((bundle / "ensemble.json").read_text(encoding="utf-8"))
     calibration = ensemble_meta.get("calibration", {})
     if (calibration.get("scope") != "held_out_from_ensemble_fit"
@@ -126,35 +128,27 @@ def replay(bundle, snapshot, output, stride_days=7):
     origins = [pd.Timestamp(origin) for origin in sorted(origin_set)]
 
     raw = pd.DataFrame(json.loads(snapshot.read_text(encoding="utf-8")))
-    clean = DataPreprocessor().validate(raw)
+    preprocessor = DataPreprocessor()
+    clean = preprocessor.validate(raw)
+    unit_audit = preprocessor.unit_eligibility(clean)
     builder, engine = _load_engine(bundle)
-    featured = builder.transform(clean)
-    market_daily = FeatureBuilder.category_return_history(clean)
-    market_daily["category_return"] = market_daily.category_return.fillna(0.0)
-    market_histories = {}
-    for category, group in market_daily.groupby("product_category", sort=False):
-        dates = pd.to_datetime(group.report_date)
-        for origin in origins:
-            market_histories[(str(category), origin)] = group.loc[
-                dates <= origin, "category_return"].to_numpy(dtype=float).tolist()
-
-    feature_groups = {key: group for key, group in featured.groupby(SERIES_KEY, sort=False)}
+    from config.settings import get_settings
     cases, contexts = [], []
     supported_series = {series for series, _ in actual_map}
-    for key, series in clean.groupby(SERIES_KEY, sort=True):
-        series = series.sort_values("report_date")
-        name = "||".join(map(str, key))
-        if name not in supported_series:
+    for origin in origins:
+        grid, _ = preprocessor.origin_calendar_view(clean, origin, get_settings().max_fill_days)
+        if grid.empty:
             continue
-        for origin in origins:
-            history = series[series.report_date <= origin]
-            try:
-                case = engine._prepare(
-                    history, feature_groups[key],
-                    market_histories.get((str(key[0]), origin), []))
-            except (KeyError, ValueError):
+        market_daily = FeatureBuilder.category_return_history(grid)
+        market_daily["category_return"] = market_daily.category_return.fillna(0.0)
+        market_histories = {str(category): group.category_return.to_numpy(dtype=float).tolist()
+                            for category, group in market_daily.groupby("product_category", sort=False)}
+        for key, history in grid.groupby(SERIES_KEY, sort=True):
+            if "||".join(map(str, key)) not in supported_series or not np.isfinite(history.price_index.iloc[-1]):
                 continue
-            if not np.isfinite(history.price_index.to_numpy(dtype=float)).any():
+            try:
+                case = engine._prepare(history, None, market_histories.get(str(key[0]), []))
+            except (KeyError, ValueError):
                 continue
             cases.append(case)
             contexts.append((tuple(key), origin))
@@ -330,6 +324,7 @@ def replay(bundle, snapshot, output, stride_days=7):
         "origins": [origin.date().isoformat() for origin in origins],
         "source_snapshot": str(snapshot),
         "source_snapshot_sha256": _sha256(snapshot),
+        "replayed_unit_eligibility": unit_audit,
         "model_metadata_sha256": _sha256(bundle / "metadata.json"),
         "validation_forecasts_sha256": _sha256(bundle / "validation_forecasts.csv"),
         "forecast_paths": len(paths),

@@ -9,7 +9,9 @@ import pandas as pd
 
 from config.settings import get_settings
 from data.fetcher import DataFetcher
+from data.fingerprint import source_fingerprint, same_source_fingerprint
 from data.preprocessor import DataPreprocessor, SERIES_KEY, source_date
+from data.unit_policy import has_current_unit_bundle, require_current_unit_bundle
 from features.builder import CausalFeatureState, FEATURE_COLUMNS, FeatureBuilder, usable_targets
 from models.ensemble import EnsembleModel
 from models.forecast_engine import ForecastEngine
@@ -84,13 +86,22 @@ class TrainingPipeline:
         if not run_dir.is_dir():
             raise FileNotFoundError(run_id)
         clean = self.preprocessor.validate(raw)
+        fingerprint = self._fingerprint(raw, clean)
+        # A partially fitted legacy run has no proven current-policy input identity.
+        metadata_path = run_dir / "metadata.json"
+        if not metadata_path.is_file():
+            raise ValueError("Resume held: existing fitted bundle has no unit-policy metadata")
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        require_current_unit_bundle(metadata)
+        if not same_source_fingerprint(metadata.get("data_fingerprint"), fingerprint):
+            raise ValueError("Resume held: fitted bundle source snapshot does not match")
         train, validation, test = self.preprocessor.split_three(
             clean, self.cfg.validation_size, self.cfg.test_size)
         split = {"train": self._partition_bounds(train),
                  "validation": self._partition_bounds(validation),
                  "test": self._partition_bounds(test)}
         builder = FeatureBuilder(run_dir).load()
-        featured = builder.transform(clean)
+        featured, feature_audit = self._source_asof_training_features(clean, builder, None)
         lgbm = LightGBMModel(run_dir)
         lgbm.load()
         lstm = LSTMModel(run_dir)
@@ -109,12 +120,14 @@ class TrainingPipeline:
         return self._finish_candidate(
             raw, clean, featured, train, validation, test, split, run_dir,
             builder, lgbm, lstm, lgbm_metrics, relative_lstm_metrics, activate,
-            base_model_scope='unknown_for_resumed_base_models')
+            data_fingerprint=fingerprint,
+            base_model_scope='unknown_for_resumed_base_models', training_feature_audit=feature_audit)
 
     def recalibrate_candidate(self, run_id, activate=False):
         """Create a recalibrated child bundle while preserving its immutable parent."""
         parent_dir = self.store.runs / run_id
         metadata = json.loads((parent_dir / "metadata.json").read_text(encoding="utf-8"))
+        require_current_unit_bundle(metadata)
         parent_test = dict(metadata["metrics"]["test"]["ensemble"])
         if "within_10_accuracy_pct" not in parent_test:
             saved_test = parent_dir / "test_forecasts.csv"
@@ -161,7 +174,8 @@ class TrainingPipeline:
         if active_path is not None:
             active = json.loads((active_path / 'metadata.json').read_text(encoding='utf-8'))
             comparable = (
-                active.get('data_fingerprint') == metadata.get('data_fingerprint')
+                has_current_unit_bundle(active) and has_current_unit_bundle(metadata)
+                and same_source_fingerprint(active.get('data_fingerprint'), metadata.get('data_fingerprint'))
                 and active.get('split') == metadata.get('split')
                 and active.get('metrics', {}).get('evaluation_stride_days')
                 == metadata.get('metrics', {}).get('evaluation_stride_days')
@@ -274,16 +288,20 @@ class TrainingPipeline:
             cutoff = available_through
             cutoff_basis = "explicit_report_date_cutoff"
         _, audit = self.preprocessor.source_target_availability(train, cutoff)
-        features_verified = bool(
-            feature_audit
-            and feature_audit.get("status") == "report_date_asof_reconstructed")
+        feature_availability_status = "not_reconstructed"
+        if isinstance(feature_audit, dict):
+            if feature_audit.get("status") == "report_date_asof_reconstructed":
+                feature_availability_status = "report_date_as_of_origins"
+            elif (feature_audit.get("status") == "origin_calendar_reconstructed"
+                  and feature_audit.get("origin_calendar_policy")
+                  == "eligible-prefix-serving-grid-v1"):
+                feature_availability_status = "report_date_only_origin_grid_reconstructed"
         audit.update({
             "fit_cutoff_basis": cutoff_basis,
             "report_date_cutoff_applied": bool(
                 audit["labels_available_by_fit_cutoff"] > 0),
             "training_label_filtering_applied": bool(label_filtering_applied),
-            "feature_availability_status": (
-                "report_date_as_of_origins" if features_verified else "not_reconstructed"),
+            "feature_availability_status": feature_availability_status,
             "feature_availability_audit": feature_audit,
             "point_in_time_training_verified": False,
             "point_in_time_limitation": (
@@ -325,12 +343,9 @@ class TrainingPipeline:
         }
 
     @staticmethod
-    def _fingerprint(raw):
-        columns = [c for c in SERIES_KEY + ["report_date", "price_index", "source_pdf"]
-                   if c in raw.columns]
-        stable = raw[columns].astype(str).sort_values(columns).reset_index(drop=True)
-        values = pd.util.hash_pandas_object(stable, index=False).to_numpy().tobytes()
-        return hashlib.sha256(values).hexdigest()
+    def _fingerprint(raw, clean=None):
+        validated = DataPreprocessor().validate(raw) if clean is None else clean
+        return source_fingerprint(raw, SERIES_KEY, validated)
 
     @staticmethod
     def _evaluation_origins(start, end, horizon_days, stride_days):
@@ -362,32 +377,21 @@ class TrainingPipeline:
 
         for origin in origins:
             origin_key = pd.Timestamp(origin).date().isoformat()
-            if origin_key not in cutoffs:
-                raise ValueError(f"Missing source-availability cutoff for origin {origin_key}")
-            input_view, source_audits[origin_key] = self.preprocessor.source_input_view(
-                clean, cutoffs[origin_key])
-            cutoff_date = pd.Timestamp(
-                source_audits[origin_key]["report_date_cutoff_manila"]).date()
-            if cutoff_date > pd.Timestamp(origin).date():
-                raise ValueError(
-                    f"Source-availability cutoff for {origin_key} falls after its forecast origin")
-            input_view = input_view.loc[input_view.report_date <= origin].copy()
-            feature_inputs = []
-            for _, series in input_view.groupby(SERIES_KEY, sort=True):
-                series = series.sort_values("report_date")
-                feature_inputs.append(ForecastEngine._append_day(
-                    series, pd.Timestamp(series.report_date.iloc[-1]) + pd.Timedelta(days=1)))
-            if not feature_inputs:
+            if cutoffs is None:
+                input_view, source_audits[origin_key] = self.preprocessor.origin_calendar_view(
+                    clean, pd.Timestamp(origin), self.cfg.max_fill_days)
+            else:
+                if origin_key not in cutoffs:
+                    raise ValueError(f"Missing source-availability cutoff for origin {origin_key}")
+                input_view, source_audits[origin_key] = self.preprocessor.source_input_view(
+                    clean, cutoffs[origin_key])
+                cutoff_date = pd.Timestamp(
+                    source_audits[origin_key]["report_date_cutoff_manila"]).date()
+                if cutoff_date > pd.Timestamp(origin).date():
+                    raise ValueError(
+                        f"Source-availability cutoff for {origin_key} falls after its forecast origin")
+            if input_view.empty:
                 continue
-            # Build one panel so category-return features use the same peer
-            # products as the fitted feature contract, while every price in
-            # the panel remains restricted to this origin's report-date cutoff.
-            featured_as_of = engine.builder.transform(pd.concat(
-                feature_inputs, ignore_index=True).sort_values(
-                    SERIES_KEY + ["report_date"]).reset_index(drop=True))
-            feature_groups = {
-                key: group for key, group in featured_as_of.groupby(SERIES_KEY, sort=False)
-            }
             market_daily = FeatureBuilder.category_return_history(input_view)
             market_daily["category_return"] = market_daily.category_return.fillna(0.0)
             market_histories = {}
@@ -404,7 +408,7 @@ class TrainingPipeline:
                     continue
                 market_history = market_histories.get(str(full_series.product_category.iloc[-1]), [])
                 try:
-                    prepared = engine._prepare(history, feature_groups.get(key), market_history)
+                    prepared = engine._prepare(history, None, market_history)
                 except ValueError:
                     continue
                 last_seven = history.price_index[
@@ -468,21 +472,27 @@ class TrainingPipeline:
         for target_date in dates:
             origin = pd.Timestamp(target_date) - pd.Timedelta(days=1)
             origin_key = origin.date().isoformat()
-            if origin_key not in cutoffs:
-                raise ValueError(
-                    f"Missing report-date cutoff for training origin {origin_key}")
-            input_view, input_audit = self.preprocessor.source_input_view(
-                clean, cutoffs[origin_key])
-            cutoff_date = pd.Timestamp(input_audit["report_date_cutoff_manila"]).date()
-            if cutoff_date != origin.date():
-                raise ValueError(
-                    f"Training report-date cutoff for {origin_key} must fall on that Manila origin date")
+            if cutoffs is None:
+                input_view, input_audit = self.preprocessor.origin_calendar_view(
+                    clean, origin, self.cfg.max_fill_days)
+            else:
+                if origin_key not in cutoffs:
+                    raise ValueError(
+                        f"Missing report-date cutoff for training origin {origin_key}")
+                input_view, input_audit = self.preprocessor.source_input_view(
+                    clean, cutoffs[origin_key])
+                cutoff_date = pd.Timestamp(input_audit["report_date_cutoff_manila"]).date()
+                if cutoff_date != origin.date():
+                    raise ValueError(
+                        f"Training report-date cutoff for {origin_key} must fall on that Manila origin date")
             input_audits.append(input_audit)
             input_view = input_view.loc[input_view.report_date <= origin].copy()
 
             # The target row uses only the seven category returns ending at its
             # origin. Include one earlier date so the first return in that
             # window has its prior price available.
+            if input_view.empty:
+                continue
             market_start = origin - pd.Timedelta(days=7)
             market_view = input_view.loc[input_view.report_date >= market_start]
             market_daily = FeatureBuilder.category_return_history(market_view)
@@ -521,9 +531,11 @@ class TrainingPipeline:
             source_features, on=SERIES_KEY + ["report_date"], how="left",
             validate="one_to_one", sort=False)
         cutoff_times = [pd.Timestamp(audit["report_date_as_of_utc"])
-                        for audit in input_audits]
+                        for audit in input_audits if "report_date_as_of_utc" in audit]
         audit = {
-            "status": "report_date_asof_reconstructed",
+            "status": ("report_date_asof_reconstructed" if cutoffs is not None else "origin_calendar_reconstructed"),
+            "origin_calendar_policy": "eligible-prefix-serving-grid-v1",
+            "origin_calendar_coverage": input_audits,
             "availability_policy": "report_date_assumed_available_by_end_of_day_Asia/Manila",
             "reconstruction": "causal_state_target_rows_only",
             "target_date_through": (
@@ -545,71 +557,11 @@ class TrainingPipeline:
 
     def _backtest(self, clean, featured, partition, engine, return_paths=False,
                   source_availability_cutoffs=None):
-        if source_availability_cutoffs is not None:
-            return self._backtest_as_of_sources(
-                clean, partition, engine, source_availability_cutoffs,
-                return_paths=return_paths)
-        start = pd.Timestamp(partition.report_date.min())
-        end = pd.Timestamp(partition.report_date.max())
-        origins = self._evaluation_origins(
-            start, end, self.cfg.monthly_horizon, self.cfg.evaluation_stride)
-        rows, path_rows, cases, contexts = [], [], [], []
-        feature_groups = {key: group for key, group in featured.groupby(SERIES_KEY, sort=False)}
-        market_daily = FeatureBuilder.category_return_history(clean)
-        market_daily['category_return'] = market_daily.category_return.fillna(0.0)
-        market_histories = {}
-        for category, group in market_daily.groupby('product_category', sort=False):
-            dates = pd.to_datetime(group.report_date)
-            for origin in origins:
-                market_histories[(str(category), pd.Timestamp(origin))] = (
-                    group.loc[dates <= origin, 'category_return'].to_numpy(dtype=float).tolist())
-        for key, full_series in clean.groupby(SERIES_KEY, sort=True):
-            full_series = full_series.sort_values("report_date")
-            actual = full_series.set_index("report_date").observed_price
-            for origin in origins:
-                history = full_series[full_series.report_date <= origin]
-                try:
-                    category = str(full_series.product_category.iloc[-1])
-                    market_history = market_histories.get((category, pd.Timestamp(origin)), [])
-                    prepared = engine._prepare(history, feature_groups[key], market_history)
-                except ValueError:
-                    continue
-                cases.append(prepared)
-                last_seven = history.price_index[np.isfinite(history.price_index)].tail(7).to_numpy()
-                contexts.append((key, origin, actual, last_seven))
-        paths = engine.forecast_many(cases, self.cfg.monthly_horizon)
-        for path, context in zip(paths, contexts):
-            key, origin, actual, last_seven = context
-            if pd.Timestamp(path.dates[0]) != origin + pd.Timedelta(days=1):
-                continue
-            if not len(last_seven):
-                continue
-            persistence = path.anchor
-            moving_average = float(last_seven.mean())
-            seasonal = np.resize(last_seven[-min(7, len(last_seven)):],
-                                 self.cfg.monthly_horizon)
-            for h, date in enumerate(pd.to_datetime(path.dates), start=1):
-                truth = actual.get(date, np.nan)
-                row = {
-                    "series": "||".join(map(str, key)), "origin": origin,
-                    "date": date, "horizon": h,
-                    "actual": float(truth) if np.isfinite(truth) else np.nan,
-                    "anchor": path.anchor, "lstm": path.lstm[h - 1],
-                    "lgbm": path.lgbm[h - 1], "persistence": persistence,
-                    "seasonal7": seasonal[h - 1], "moving_average7": moving_average,
-                }
-                path_rows.append(row)
-                if np.isfinite(truth):
-                    rows.append(row)
-        result = pd.DataFrame(rows)
-        if result.empty:
-            raise ValueError("No observed labels were available for sampled backtesting")
-        if return_paths:
-            paths = pd.DataFrame(path_rows)
-            if paths.empty:
-                raise ValueError("No full forecast paths were generated for backtesting")
-            return result, paths
-        return result
+        # Both modes reconstruct the same origin-specific serving grid.
+        # Ignore full-snapshot precomputed features retained in this signature.
+        return self._backtest_as_of_sources(
+            clean, partition, engine, source_availability_cutoffs,
+            return_paths=return_paths)
 
     @staticmethod
     def _metrics(frame, prediction):
@@ -740,9 +692,13 @@ class TrainingPipeline:
         except FileNotFoundError:
             return None
         metadata = json.loads((active_dir / "metadata.json").read_text(encoding="utf-8"))
+        try:
+            require_current_unit_bundle(metadata)
+        except ValueError as exc:
+            raise RuntimeError("Cannot evaluate the active champion: incompatible explicit-row unit policy; promotion is blocked") from exc
         active_stride = metadata.get("metrics", {}).get("evaluation_stride_days")
         if (source_availability_cutoffs is None
-                and metadata.get("data_fingerprint") == fingerprint
+                and same_source_fingerprint(metadata.get("data_fingerprint"), fingerprint)
                 and metadata.get("split") == _jsonable(split)
                 and active_stride == self.cfg.evaluation_stride
                 and metadata.get("metrics", {}).get("evaluation_origin_policy")
@@ -767,7 +723,7 @@ class TrainingPipeline:
 
         try:
             builder = FeatureBuilder(active_dir).load()
-            featured = builder.transform(clean)
+            featured = None
             lgbm = LightGBMModel(active_dir)
             lgbm.load()
             lstm = LSTMModel(active_dir)
@@ -806,6 +762,7 @@ class TrainingPipeline:
         self._training_availability_mode = (
             "source_as_of" if strict_sources else "report_date_causal")
         clean = self.preprocessor.validate(raw)
+        fingerprint = self._fingerprint(raw, clean)
         train, validation, test = self.preprocessor.split_three(
             clean, self.cfg.validation_size, self.cfg.test_size)
         tuning_partition = self._tuning_partition(validation)
@@ -830,7 +787,14 @@ class TrainingPipeline:
                  "validation": self._partition_bounds(validation),
                  "test": self._partition_bounds(test)}
 
-        builder = FeatureBuilder(run_dir).fit(train)
+        fit_calendar_date = pd.Timestamp(train.report_date.max())
+        if strict_sources:
+            fit_calendar_date = min(fit_calendar_date, pd.Timestamp(
+                self.preprocessor.source_target_availability(train, fit_source_cutoff)[1][
+                    "fit_report_date_cutoff_manila"]))
+        fit_inputs, _ = self.preprocessor.origin_calendar_view(
+            clean, fit_calendar_date, self.cfg.max_fill_days)
+        builder = FeatureBuilder(run_dir).fit(fit_inputs)
         feature_audit = None
         if strict_sources:
             featured, feature_audit = self._source_asof_training_features(
@@ -845,7 +809,8 @@ class TrainingPipeline:
             featured["_fit_label_available"] = featured[
                 "_fit_label_available"].fillna(False).astype(bool)
         else:
-            featured = builder.transform(clean)
+            featured, feature_audit = self._source_asof_training_features(
+                clean, builder, None, through_date=tuning_partition.report_date.max())
         train_mask = featured.report_date.between(train.report_date.min(), train.report_date.max())
         val_mask = featured.report_date.between(tuning_partition.report_date.min(), tuning_partition.report_date.max())
         train_rows = train_mask & usable_targets(featured)
@@ -862,11 +827,11 @@ class TrainingPipeline:
             featured.loc[val_rows, FEATURE_COLUMNS],
             featured.loc[val_rows, "observed_price"])
 
-        lstm = LSTMModel(run_dir).fit_scalers(train)
+        lstm = LSTMModel(run_dir).fit_scalers(fit_inputs)
         train_start, train_end = train.report_date.min(), train.report_date.max()
         val_start, val_end = tuning_partition.report_date.min(), tuning_partition.report_date.max()
         train_featured = featured
-        anchor_column = None
+        anchor_column = "forecast_anchor"
         if strict_sources:
             train_featured = featured.copy()
             train_featured.loc[~train_featured["_fit_label_available"],
@@ -883,6 +848,7 @@ class TrainingPipeline:
         return self._finish_candidate(
             raw, clean, featured, train, validation, test, split, run_dir,
             builder, lgbm, lstm, lgbm_metrics, relative_lstm_metrics, activate,
+            data_fingerprint=fingerprint,
             fit_source_cutoff=fit_source_cutoff,
             source_availability_cutoffs=source_availability_cutoffs,
             training_feature_audit=feature_audit,
@@ -934,7 +900,7 @@ class TrainingPipeline:
 
     def _finish_candidate(self, raw, clean, featured, train, validation, test,
                           split, run_dir, builder, lgbm, lstm, lgbm_metrics,
-                          relative_lstm_metrics, activate,
+                          relative_lstm_metrics, activate, data_fingerprint,
                           base_model_scope='calibration_excluded_from_early_stopping',
                           fit_source_cutoff=None, source_availability_cutoffs=None,
                           training_feature_audit=None, label_filtering_applied=False):
@@ -990,6 +956,10 @@ class TrainingPipeline:
             ),
             "observed_rows": int(clean.is_observed.sum()),
             "series_count": int(clean.groupby(SERIES_KEY).ngroups),
+            "unit_eligibility": self.preprocessor.unit_eligibility(clean),
+            "origin_calendar_policy": "eligible-prefix-serving-grid-v1",
+            "validation_origin_calendar_coverage": validation_forecasts.attrs.get("report_date_availability_by_origin"),
+            "test_origin_calendar_coverage": test_forecasts.attrs.get("report_date_availability_by_origin"),
             "training_report_date_availability": training_source_audit,
         }
 
@@ -1023,7 +993,7 @@ class TrainingPipeline:
                 training_source_audit["point_in_time_training_verified"]),
             "trained_at": datetime.now(timezone.utc).isoformat(),
         }
-        fingerprint = self._fingerprint(raw)
+        fingerprint = data_fingerprint
         champion = self._active_champion_metrics(
             clean, test, fingerprint, split,
             source_availability_cutoffs=source_availability_cutoffs)

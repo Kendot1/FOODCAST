@@ -61,6 +61,8 @@ def _metrics_report(rows):
 def replay(bundle, snapshot, output, report=None):
     bundle, snapshot, output = Path(bundle), Path(snapshot), Path(output)
     metadata = json.loads((bundle / "metadata.json").read_text(encoding="utf-8"))
+    from data.unit_policy import require_current_unit_bundle
+    require_current_unit_bundle(metadata)
     validation = pd.read_csv(bundle / "validation_forecasts.csv")
     validation["origin_dt"] = pd.to_datetime(validation.origin).dt.normalize()
     validation["date_dt"] = pd.to_datetime(validation.date).dt.normalize()
@@ -84,35 +86,29 @@ def replay(bundle, snapshot, output, report=None):
     # The snapshot may contain later rows, but each model input below is sliced
     # to its forecast origin. Validation outcomes come only from the sealed CSV.
     raw = pd.DataFrame(json.loads(snapshot.read_text(encoding="utf-8")))
-    clean = DataPreprocessor().validate(raw)
+    preprocessor = DataPreprocessor()
+    clean = preprocessor.validate(raw)
+    unit_audit = preprocessor.unit_eligibility(clean)
     builder = FeatureBuilder(bundle).load()
-    featured = builder.transform(clean)
-    market_daily = FeatureBuilder.category_return_history(clean)
-    market_daily["category_return"] = market_daily.category_return.fillna(0.0)
-    market_histories = {}
-    for category, group in market_daily.groupby("product_category", sort=False):
-        dates = pd.to_datetime(group.report_date)
-        for origin in origins:
-            market_histories[(str(category), pd.Timestamp(origin))] = group.loc[
-                dates <= origin, "category_return"].to_numpy(dtype=float).tolist()
-
+    from config.settings import get_settings
     engine = _engine(bundle, builder)
-    feature_groups = {key: group for key, group in
-                      featured.groupby(SERIES_KEY, sort=False)}
     cases, contexts = [], []
-    for key, full_series in clean.groupby(SERIES_KEY, sort=True):
-        full_series = full_series.sort_values("report_date")
-        for origin in origins:
-            history = full_series[full_series.report_date <= origin]
+    for origin in origins:
+        grid, _ = preprocessor.origin_calendar_view(clean, origin, get_settings().max_fill_days)
+        if grid.empty:
+            continue
+        market_daily = FeatureBuilder.category_return_history(grid)
+        market_daily["category_return"] = market_daily.category_return.fillna(0.0)
+        market_histories = {str(category): group.category_return.to_numpy(dtype=float).tolist()
+                            for category, group in market_daily.groupby("product_category", sort=False)}
+        for key, history in grid.groupby(SERIES_KEY, sort=True):
+            if not np.isfinite(history.price_index.iloc[-1]):
+                continue
             try:
-                category = str(full_series.product_category.iloc[-1])
-                case = engine._prepare(
-                    history, feature_groups[key],
-                    market_histories.get((category, pd.Timestamp(origin)), []))
+                case = engine._prepare(history, None, market_histories.get(str(key[0]), []))
             except (KeyError, ValueError):
                 continue
-            last_seven = history.price_index[
-                np.isfinite(history.price_index)].tail(7).to_numpy(dtype=float)
+            last_seven = history.price_index[np.isfinite(history.price_index)].tail(7).to_numpy(dtype=float)
             if not len(last_seven):
                 continue
             cases.append(case)
@@ -236,6 +232,7 @@ def replay(bundle, snapshot, output, report=None):
                               "end": end.date().isoformat()},
         "source_snapshot": str(snapshot),
         "source_snapshot_sha256": _sha256(snapshot),
+        "replayed_unit_eligibility": unit_audit,
         "source_snapshot_metadata": snapshot_metadata,
         "active_source_data": metadata.get("metrics", {}).get("source_data"),
         "validation_forecasts_sha256": _sha256(bundle / "validation_forecasts.csv"),

@@ -29,21 +29,8 @@ def save_json(path, value):
 
 def extend_inputs(clean, origin, max_fill_days):
     """Extend the existing daily panel, without creating observed prices."""
-    import pandas as pd
-    from data.preprocessor import SERIES_KEY
-
-    groups = []
-    for key, history in clean.groupby(SERIES_KEY, sort=True):
-        history = history.set_index("report_date").sort_index()
-        history = history.reindex(pd.date_range(history.index.min(), origin))
-        for column, value in zip(SERIES_KEY, key):
-            history[column] = value
-        history["is_observed"] = history.is_observed.fillna(False).astype(bool)
-        history["observed_price"] = history.observed_price.where(history.is_observed)
-        history["price_index"] = history.observed_price.ffill(limit=max_fill_days)
-        history.index.name = "report_date"
-        groups.append(history.reset_index())
-    return pd.concat(groups, ignore_index=True)
+    from data.preprocessor import DataPreprocessor
+    return DataPreprocessor.origin_calendar_view(clean, origin, max_fill_days)[0]
 
 
 def freeze(output, through):
@@ -52,6 +39,7 @@ def freeze(output, through):
     from config.settings import get_settings
     from data.fetcher import DataFetcher, iso_report_date
     from data.preprocessor import DataPreprocessor, SERIES_KEY
+    from data.unit_policy import require_current_unit_bundle, require_complete_unit_coverage
     from features.builder import FeatureBuilder
     from models.registry import ModelRegistry
     from models.model_store import ModelStore
@@ -66,10 +54,11 @@ def freeze(output, through):
     start = issue_day + timedelta(days=1)
     deadline = datetime.combine(start, time.min, PH_TIME)
     output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
-    # A failed attempt leaves its inputs/selection for diagnosis; never overwrite.
+    # An incompatible model or unit-held selection cannot define complete scope.
     store = ModelStore()
     run_dir = store.active_path()
+    metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
+    require_current_unit_bundle(metadata)
     bundle_hashes = {name: digest(run_dir / name) for name in BUNDLE}
     source_hashes = {str(path.relative_to(ROOT)): digest(path)
                      for path in sorted((ROOT / "model_trainer").rglob("*.py"))
@@ -78,11 +67,17 @@ def freeze(output, through):
     raw = DataFetcher().fetch_all(through_date=through)
     if pd.to_datetime(raw.report_date).max().date() > issue_day:
         raise ValueError("Source contains future dates")
+    preprocessor = DataPreprocessor()
+    validated = preprocessor.validate(raw)
+    unit_audit = preprocessor.unit_eligibility(validated)
+    require_complete_unit_coverage(unit_audit)
+    output.mkdir(parents=True, exist_ok=False)
+    # A failed attempt after this gate preserves inputs/selection; never overwrite.
     snapshot = output / "supabase_inputs.json"
     with snapshot.open("x", encoding="utf-8") as stream:
         stream.write(raw.to_json(orient="records", date_format="iso"))
     cfg = get_settings()
-    clean = extend_inputs(DataPreprocessor().validate(raw), origin, cfg.max_fill_days)
+    clean = extend_inputs(validated, origin, cfg.max_fill_days)
     identities = ["||".join(map(str, key)) for key, _ in clean.groupby(SERIES_KEY, sort=True)]
     selection = {
         "selected_at": datetime.now(timezone.utc).isoformat(),
@@ -90,6 +85,7 @@ def freeze(output, through):
         "model_metadata_sha256": digest(run_dir / "metadata.json"),
         "model_bundle_sha256": bundle_hashes,
         "declared_series": identities,
+        "unit_eligibility": unit_audit,
         "decision": "Retain incumbent: development replacements do not consistently improve Within-10 and all three error metrics. No holdout outcome used for selection.",
         "input_cutoff": through, "forecast_origin": issue_day.isoformat(),
         "max_fill_days": cfg.max_fill_days,

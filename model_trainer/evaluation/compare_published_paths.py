@@ -28,7 +28,7 @@ HORIZONS = ("daily", "weekly", "monthly")
 
 def _load_engine(bundle, clean):
     builder = FeatureBuilder(bundle).load()
-    featured = builder.transform(clean)
+    featured = None  # Backtest reconstructs each origin independently.
     lgbm = LightGBMModel(bundle)
     lgbm.load()
     lstm = LSTMModel(bundle)
@@ -173,10 +173,14 @@ def _partitions_from_metadata(clean, split_metadata, pipeline):
 
 def compare(candidate_run, snapshot, output, partition_name="validation"):
     candidate_run, snapshot, output = Path(candidate_run), Path(snapshot), Path(output)
+    from data.unit_policy import require_current_unit_bundle
     candidate_meta = json.loads((candidate_run / "metadata.json").read_text(encoding="utf-8"))
+    require_current_unit_bundle(candidate_meta)
     raw = pd.DataFrame(json.loads(snapshot.read_text(encoding="utf-8")))
     pipeline = TrainingPipeline()
-    fingerprint = pipeline._fingerprint(raw)
+    clean = pipeline.preprocessor.validate(raw)
+    unit_audit = pipeline.preprocessor.unit_eligibility(clean)
+    fingerprint = pipeline._fingerprint(raw, clean)
     if fingerprint != candidate_meta.get("data_fingerprint"):
         raise ValueError("Snapshot fingerprint does not match candidate provenance")
 
@@ -186,10 +190,10 @@ def compare(candidate_run, snapshot, output, partition_name="validation"):
         raise ValueError("Candidate does not use the current evaluation-origin policy")
     active_run = pipeline.store.active_path()
     active_meta = json.loads((active_run / "metadata.json").read_text(encoding="utf-8"))
+    require_current_unit_bundle(active_meta)
     if active_meta.get("data_fingerprint") != fingerprint:
         raise ValueError("Active and candidate bundles have different source snapshots")
 
-    clean = pipeline.preprocessor.validate(raw)
     partitions = _partitions_from_metadata(clean, candidate_meta.get("split", {}), pipeline)
     if partition_name not in {"validation", "test"}:
         raise ValueError("Only chronological validation or development test can be compared")
@@ -232,6 +236,7 @@ def compare(candidate_run, snapshot, output, partition_name="validation"):
                 statuses[metric.get("evidence_status", "missing")] += 1
                 numeric += isinstance(metric.get("confidence_score"), (int, float))
     report = {
+        "replayed_unit_eligibility": unit_audit,
         "active_run": active_run.name,
         "candidate_run": candidate_run.name,
         "evaluation_partition": partition_name,

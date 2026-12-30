@@ -41,7 +41,11 @@ def canonical_actuals(raw):
             raise ValueError(f"Invalid {column} requires reconciliation")
     # The preprocessor rejects conflicting duplicates and preserves observed
     # prices separately from forward-filled inputs. Export only those labels.
-    clean = DataPreprocessor().validate(raw)
+    preprocessor = DataPreprocessor()
+    clean = preprocessor.validate(raw)
+    unit_audit = preprocessor.unit_eligibility(clean)
+    if unit_audit["unit_held_observed_rows"]:
+        raise ValueError("Observed unit-held rows require reconciliation; do not drop labels")
     labels = clean.loc[clean.is_observed].copy()
     if labels.empty:
         raise ValueError("No observed source labels")
@@ -49,8 +53,10 @@ def canonical_actuals(raw):
     labels["target_date"] = labels.report_date.dt.strftime("%Y-%m-%d")
     labels["actual"] = labels.observed_price
     labels["is_observed"] = "true"
-    return labels[["series", "target_date", "actual", "is_observed"]].sort_values(
-        ["series", "target_date"]), int(observed.sum())
+    result = labels[["series", "target_date", "actual", "is_observed"]].sort_values(
+        ["series", "target_date"])
+    result.attrs["unit_eligibility"] = unit_audit
+    return result, int(observed.sum())
 
 
 def export(contract_path, output):
@@ -83,6 +89,7 @@ def export(contract_path, output):
         "raw_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
         "raw_rows": len(raw), "raw_observed_rows": observed_count,
         "canonical_observed_rows": len(labels),
+        "unit_eligibility": labels.attrs["unit_eligibility"],
         "identical_observed_duplicates_collapsed": observed_count - len(labels),
         "observed_series": int(labels.series.nunique()),
         "observed_rows_by_date": labels.groupby("target_date").size().to_dict(),
