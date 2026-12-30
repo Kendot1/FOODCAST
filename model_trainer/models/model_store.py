@@ -81,6 +81,8 @@ class ModelStore:
                 raise ValueError(f"Hash mismatch in {name}")
         if evidence_dir is None:
             raise ValueError("Reviewed final-holdout evidence is required for activation")
+        from data.unit_policy import require_current_unit_bundle
+        require_current_unit_bundle(metadata)
         from evaluation.promotion import verify_promotion_evidence
         evidence = verify_promotion_evidence(path, evidence_dir)
         payload = {"schema_version": 2, "active_run": run_id,

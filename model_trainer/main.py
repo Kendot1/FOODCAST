@@ -135,6 +135,7 @@ def cmd_check(_args):
 
 def cmd_preview(args):
     """Generate local forecasts without resolving product IDs or publishing."""
+    from config.settings import get_settings
     from data.fetcher import DataFetcher
     from data.preprocessor import DataPreprocessor, SERIES_KEY
     from features.builder import FeatureBuilder
@@ -143,7 +144,9 @@ def cmd_preview(args):
 
     raw = (_read_data(args.data, args.through) if args.data else
            DataFetcher().fetch_all(through_date=args.through))
-    clean = DataPreprocessor().validate(raw)
+    preprocessor = DataPreprocessor()
+    clean = preprocessor.validate(raw)
+    unit_audit = preprocessor.unit_eligibility(clean)
     registry = ModelRegistry.get().load_all()
     query = (args.product or "").casefold()
     results, failures = [], []
@@ -155,19 +158,16 @@ def cmd_preview(args):
         selected.append((key, series))
         if len(selected) >= args.limit:
             break
-    market_daily = FeatureBuilder.category_return_history(clean)
-    market_daily["category_return"] = market_daily.category_return.fillna(0.0)
-    market_groups = {str(category): group for category, group
-                     in market_daily.groupby("product_category", sort=False)}
     prepared, metadata = [], []
     for key, series in selected:
         try:
             category = str(key[0])
             origin = pd.Timestamp(series.report_date.max())
-            market = market_groups.get(category)
-            market_history = ([] if market is None else market.loc[
-                pd.to_datetime(market.report_date) <= origin,
-                "category_return"].to_numpy(dtype=float).tolist())
+            grid, _ = preprocessor.origin_calendar_view(clean, origin, get_settings().max_fill_days)
+            market_daily = FeatureBuilder.category_return_history(grid)
+            market_daily["category_return"] = market_daily.category_return.fillna(0.0)
+            market_history = market_daily.loc[market_daily.product_category == category,
+                "category_return"].to_numpy(dtype=float).tolist()
             prepared.append(registry.engine._prepare(series, None, market_history))
             metadata.append((key, series))
         except (ValueError, FileNotFoundError) as exc:
@@ -196,7 +196,7 @@ def cmd_preview(args):
         raise ValueError(f"No forecastable product series found{detail}; failures={failures[:1]}")
     print(json.dumps({"model_run_id": registry.run_id,
                       "published": False, "series": results,
-                      "failures": failures}, indent=2))
+                      "unit_eligibility": unit_audit, "failures": failures}, indent=2))
 
 
 def cmd_schedule(args):

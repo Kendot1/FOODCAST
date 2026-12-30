@@ -11,6 +11,11 @@ from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
+from data.unit_policy import (
+    CANONICAL_UNITS, UNIT_AUDIT_ATTR, UNIT_POLICY_ID, UnitEligibilityHold,
+    classify_explicit_unit, normalize_unit_token, require_unit_audit,
+    has_current_unit_bundle, require_current_unit_bundle,
+)
 from data.fingerprint import (
     SOURCE_FINGERPRINT_PREFIX, same_source_fingerprint, source_fingerprint,
 )
@@ -58,7 +63,7 @@ def _trainer_tree():
     return _read_ast(MODEL_ROOT / "pipeline" / "trainer.py")
 
 
-def _actual_validator(raw):
+def _actual_preprocessor():
     """Execute exact validator class with fake settings only, no config import."""
     tree = _read_ast(MODEL_ROOT / "data" / "preprocessor.py")
     use = [n for n in tree.body if (
@@ -67,9 +72,17 @@ def _actual_validator(raw):
         or isinstance(n, ast.ClassDef) and n.name == "DataPreprocessor"
     )]
     scope = {"pd":pd, "np":np, "re":re, "datetime":datetime,
-             "get_settings": lambda: SimpleNamespace(max_fill_days=7)}
+             "get_settings": lambda: SimpleNamespace(max_fill_days=7),
+             "CANONICAL_UNITS":CANONICAL_UNITS, "UNIT_AUDIT_ATTR":UNIT_AUDIT_ATTR,
+             "UNIT_POLICY_ID":UNIT_POLICY_ID, "UnitEligibilityHold":UnitEligibilityHold,
+             "classify_explicit_unit":classify_explicit_unit, "normalize_unit_token":normalize_unit_token,
+             "require_unit_audit":require_unit_audit}
     exec(compile(ast.Module(body=use, type_ignores=[]), "<exact-validator-source>", "exec"), scope)
-    return scope["DataPreprocessor"]().validate(raw)
+    return scope["DataPreprocessor"]
+
+
+def _actual_validator(raw):
+    return _actual_preprocessor()().validate(raw)
 
 
 class _FixturePreprocessor:
@@ -101,10 +114,12 @@ def _active_comparison(stored_fp, current_fp, *, source_cutoffs=None,
     split = {"test": {"start": "2096-01-01", "end": "2096-01-03"}} if split is None else split
     metadata_split = split if metadata_split is None else metadata_split
     metadata={"data_fingerprint": stored_fp, "split": metadata_split, "metrics":{
+        "source_data":{"origin_calendar_policy":"eligible-prefix-serving-grid-v1","unit_eligibility": _actual_validator(_raw()).attrs[UNIT_AUDIT_ATTR]},
         "evaluation_stride_days": stride, "evaluation_origin_policy": policy,
         "test":{"ensemble":{"within_10_accuracy_pct": 80.0, "n": 3}}}}
     counter = Mock(side_effect=ValueError("Synthetic recomputation boundary; no model loaded"))
     inputs = {"json": json, "_jsonable":lambda x:x, "same_source_fingerprint":same_source_fingerprint,
+              "require_current_unit_bundle":require_current_unit_bundle,
               "EVALUATION_ORIGIN_POLICY":POLICY,"FeatureBuilder":counter}
     run = _exact_class_method(_trainer_tree(),"TrainingPipeline","_active_champion_metrics",inputs)
     stub = SimpleNamespace(store=SimpleNamespace(active_path=lambda:_FixturePath(metadata)),
@@ -118,7 +133,7 @@ def _recalibrate_comparable(active, parent):
     [assignment]=[n for n in ast.walk(method) if isinstance(n,ast.Assign)
         and any(isinstance(t,ast.Name) and t.id=="comparable" for t in n.targets)]
     return eval(compile(ast.Expression(assignment.value),"<exact-comparison-expression>","eval"),
-                {"same_source_fingerprint":same_source_fingerprint},
+                {"same_source_fingerprint":same_source_fingerprint, "has_current_unit_bundle":has_current_unit_bundle},
                 {"active":active,"metadata":parent})
 
 
@@ -128,7 +143,7 @@ class SourceFingerprintTests(unittest.TestCase):
                     {"source_fingerprint":source_fingerprint,"SERIES_KEY":SERIES_KEY,"DataPreprocessor":_FixturePreprocessor})
         raw = _raw()
         self.assertEqual(method(raw),_fingerprint(raw))
-        self.assertRegex(method(raw),r"^price-source-v2\.1:[0-9a-f]{64}$")
+        self.assertRegex(method(raw),r"^price-source-v4-explicit-unit-origin-grid:[0-9a-f]{64}$")
 
     def test_actual_observation_selection_changes_identity(self):
         before,after = _raw(),_raw((True,False,True))
@@ -211,8 +226,9 @@ class SourceFingerprintTests(unittest.TestCase):
         self.assertTrue(same_source_fingerprint(current,current))
         self.assertFalse(same_source_fingerprint(current,_fingerprint(_raw((True,False,True)))))
         for old in (None,True,123,{},[], "a"*64, current[16:], "price-source-v1:"+"a"*64,
-                    "price-source-v2:"+"a"*64, "price-source-v2.1:"+"g"*64, "price-source-v2.1:"+"A"*64,
-                    "price-source-v2.1:"+"a"*63, "price-source-v2.1:"+"a"*65, current+"\n"):
+                    "price-source-v2:"+"a"*64, "price-source-v2.1:"+"a"*64,
+                    SOURCE_FINGERPRINT_PREFIX+"g"*64, SOURCE_FINGERPRINT_PREFIX+"A"*64,
+                    SOURCE_FINGERPRINT_PREFIX+"a"*63, SOURCE_FINGERPRINT_PREFIX+"a"*65, current+"\n"):
             with self.subTest(old=old):
                 self.assertFalse(same_source_fingerprint(old,old))
                 self.assertFalse(same_source_fingerprint(old,current))
@@ -224,16 +240,20 @@ class SourceFingerprintTests(unittest.TestCase):
         self.assertEqual(result["evaluation"],"reused_identical_frozen_test")
         blocked.assert_not_called()
 
-    def test_actual_champion_reuse_legacy_or_flag_mismatch_reaches_existing_recompute_boundary(self):
+    def test_actual_champion_reuse_legacy_holds_before_models_and_current_mismatch_recomputes(self):
         fp=_fingerprint(_raw())
         alternate=_fingerprint(_raw((True,False,True)))
         for old,new,cutoffs in [("a"*64,"a"*64,None),(fp,alternate,None),
-                                ("a"*64,fp,None),(None,None,None),(fp,fp,{"fixture":True})]:
+                                ("a"*64,fp,None),(None,None,None),(fp,fp,{"fixture":True}),
+                                ("price-source-v2.1:"+"a"*64,fp,None)]:
             with self.subTest(old=old,new=new,cutoffs=cutoffs):
                 run,stub,split,blocked,cutoffs=_active_comparison(old,new,source_cutoffs=cutoffs)
                 with self.assertRaisesRegex(RuntimeError,"Cannot evaluate the active champion"):
                     run(stub,None,None,new,split,source_availability_cutoffs=cutoffs)
-                blocked.assert_called_once()
+                if isinstance(old,str) and old.startswith(SOURCE_FINGERPRINT_PREFIX):
+                    blocked.assert_called_once()
+                else:
+                    blocked.assert_not_called()
 
     def test_actual_champion_reuse_still_requires_split_stride_origin_policy(self):
         fp=_fingerprint(_raw())
@@ -248,7 +268,8 @@ class SourceFingerprintTests(unittest.TestCase):
         raw=_raw(); fp=_fingerprint(raw);changed=_fingerprint(_raw((True,False,True)))
         def meta(v):
             return {"data_fingerprint":v,"split":{"test":{"start":"2096-01-01"}},
-                    "metrics":{"evaluation_stride_days":30,"evaluation_origin_policy":POLICY}}
+                    "metrics":{"source_data":{"origin_calendar_policy":"eligible-prefix-serving-grid-v1","unit_eligibility":_actual_validator(raw).attrs[UNIT_AUDIT_ATTR]},
+                               "evaluation_stride_days":30,"evaluation_origin_policy":POLICY}}
         self.assertTrue(_recalibrate_comparable(meta(fp),meta(fp)))
         for a,b in [(fp,changed),(fp,"a"*64),("a"*64,"a"*64),(None,None)]:
             self.assertFalse(_recalibrate_comparable(meta(a),meta(b)))
@@ -261,6 +282,8 @@ class SourceFingerprintTests(unittest.TestCase):
         raw=pd.DataFrame([_row(1,101,is_observed=True)])
         clean=pd.DataFrame([{**_row(1,101.0,is_observed=True),"report_date":pd.Timestamp("2096-01-01"),
                              "observed_price":101.0}])
+        audit=require_unit_audit(_actual_validator(raw).attrs[UNIT_AUDIT_ATTR])
+        clean.attrs[UNIT_AUDIT_ATTR]=audit
         raw_fields=SERIES_KEY+["report_date","price_index","source_pdf","is_observed"]
         clean_fields=SERIES_KEY+["report_date","price_index","observed_price","is_observed"]
         key=[["text",v] for v in ["Fictional category","Fictional product","Fictional standard","Fictional origin","kg"]]
@@ -268,6 +291,7 @@ class SourceFingerprintTests(unittest.TestCase):
         clean_row=key+[["timestamp","2096-01-01T00:00:00"],["float",float(101).hex()],["float",float(101).hex()],["bool",True]]
         def line(x):return json.dumps(x,ensure_ascii=False,separators=(",",":")).encode("utf-8")+b"\n"
         material=(SOURCE_FINGERPRINT_PREFIX.encode("ascii")+b"\0"+
+            line(["unit_policy",UNIT_POLICY_ID,audit])+
             line(["frame","raw",raw_fields,1])+line(raw_row)+
             line(["frame","validated",clean_fields,1])+line(clean_row))
         self.assertEqual(source_fingerprint(raw,SERIES_KEY,clean),SOURCE_FINGERPRINT_PREFIX+hashlib.sha256(material).hexdigest())

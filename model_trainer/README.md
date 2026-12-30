@@ -33,6 +33,13 @@ reports realized errors; it does not itself activate models.
 The pipeline enforces one causal contract from training through serving:
 
 - a series is (category, product, variant, origin, unit);
+- units come from explicit values on the same row, using supported canonical
+  spellings/aliases only; unresolved or contradictory units are held, not inferred
+  from other dates or rows. Ambiguous same-day observed siblings are held.
+- aggregate unit eligibility separates raw, structurally valid, held, eligible
+  and canonical observed counts; complete forecast vintages and frozen selection
+  stop if unit-held rows would silently shrink coverage. The new fingerprint and
+  unit evidence policy are not compatible with legacy fitted bundles.
 - copied scraper rows can provide a bounded forward-filled input, but are never
   treated as observed labels;
 - lag, rolling, indicator, and trend features use data available before the
@@ -178,3 +185,15 @@ a vintage verified. The diagnostic-only opt-in is not production authorization.
 The source research and conditional PAGASA experiment are documented in
 `../audits/target5_20261002/PAGASA_FINDINGS.md`; those inputs are not enabled in the
 production feature builder.
+
+### Origin-specific serving-grid chronology (source candidate)
+For a fixed report-date origin, only eligible price-series rows through that
+cutoff contribute. Extend each already-known series to the cutoff using the
+existing serving calendar and bounded forward-fill from observed labels.
+Unknown-unit raw rows remain held; generated dates never become observations.
+After the existing cap the series stays represented but its missing terminal
+price prevents inference. Category returns and origin coverage are reconstructed
+from the same grid in historical training/evaluation, replay and serving.
+The v4 source identity and explicit calendar policy marker hold older bundles;
+these changes do not establish trusted publication chronology or authorize
+actual data admission, training, prediction, or deployment.

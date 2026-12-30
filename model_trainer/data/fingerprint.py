@@ -12,7 +12,10 @@ import math
 import numpy as np
 import pandas as pd
 
-SOURCE_FINGERPRINT_PREFIX = "price-source-v2.1:"
+from data.unit_policy import (
+    SOURCE_FINGERPRINT_PREFIX, UNIT_AUDIT_ATTR, UNIT_POLICY_ID,
+    is_current_source_fingerprint, require_unit_audit,
+)
 
 
 def _typed_scalar(value):
@@ -87,6 +90,8 @@ def source_fingerprint(raw, series_key, validated):
     ]
     digest = hashlib.sha256()
     digest.update(SOURCE_FINGERPRINT_PREFIX.encode("ascii") + b"\0")
+    audit = require_unit_audit(validated.attrs.get(UNIT_AUDIT_ATTR))
+    digest.update(_json_line(["unit_policy", UNIT_POLICY_ID, audit]))
     _update_frame(digest, "raw", raw, raw_columns, normalize_observed=True)
     _update_frame(digest, "validated", validated, validated_columns)
     return SOURCE_FINGERPRINT_PREFIX + digest.hexdigest()
@@ -96,7 +101,4 @@ def same_source_fingerprint(left, right):
     """Old unversioned/v2 or malformed digests cannot prove matched source rows."""
     if not isinstance(left, str) or not isinstance(right, str) or left != right:
         return False
-    if not left.startswith(SOURCE_FINGERPRINT_PREFIX):
-        return False
-    digest = left[len(SOURCE_FINGERPRINT_PREFIX):]
-    return len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    return is_current_source_fingerprint(left)

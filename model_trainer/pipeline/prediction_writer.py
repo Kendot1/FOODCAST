@@ -12,6 +12,7 @@ from supabase import create_client
 from config.settings import get_settings
 from data.fetcher import DataFetcher
 from data.preprocessor import DataPreprocessor, SERIES_KEY
+from data.unit_policy import require_complete_unit_coverage
 from features.builder import FeatureBuilder
 from models.registry import ModelRegistry
 from models.model_store import ModelStore
@@ -98,7 +99,6 @@ class PredictionWriter:
     @staticmethod
     def _extend_inputs_to_origin(clean, origin, max_fill_days):
         """Build each series through the real issue date using causal fills only."""
-        groups = []
         clean = clean.copy()
         clean["report_date"] = pd.to_datetime(clean.report_date, errors="coerce").dt.normalize()
         origin = pd.Timestamp(origin).normalize()
@@ -108,18 +108,7 @@ class PredictionWriter:
             raise ValueError("Price inputs contain an invalid report date")
         if clean.report_date.max() > origin:
             raise ValueError("Price inputs contain a report date after forecast origin")
-        for key, history in clean.groupby(SERIES_KEY, sort=True):
-            history = history.set_index("report_date").sort_index()
-            history = history.reindex(pd.date_range(history.index.min(), origin, freq="D"))
-            for column, value in zip(SERIES_KEY, key):
-                history[column] = value
-            history["is_observed"] = history.is_observed.fillna(False).astype(bool)
-            history["observed_price"] = history.observed_price.where(history.is_observed)
-            history["price_index"] = history.observed_price.ffill(limit=max_fill_days)
-            history.index.name = "report_date"
-            groups.append(history.reset_index())
-        return (pd.concat(groups, ignore_index=True)
-                .sort_values(SERIES_KEY + ["report_date"]).reset_index(drop=True))
+        return DataPreprocessor.origin_calendar_view(clean, origin, max_fill_days)[0]
 
     @staticmethod
     def _rows(product_id, dates, point, origin, product_metrics,
@@ -342,9 +331,6 @@ class PredictionWriter:
         if horizon not in HORIZON_MAP:
             raise ValueError(f"Unsupported forecast mode: {horizon}")
         registry = ModelRegistry.get().load_all()
-        product_ids = self._product_ids()
-        self.check_schema(product_ids)
-        quality_metrics = self._quality_metrics(registry.run_id, product_ids)
         today = pd.Timestamp(datetime.now(PH_TIME).date())
         raw = self.fetcher.fetch_all(through_date=today.date().isoformat())
         report_dates = pd.to_datetime(raw.get("report_date"), errors="coerce").dropna()
@@ -360,6 +346,13 @@ class PredictionWriter:
         ) + pd.offsets.MonthEnd(0)
         horizon_days = int((forecast_end.normalize() - issue_origin.normalize()).days)
         clean = self.preprocessor.validate(raw)
+        unit_audit = self.preprocessor.unit_eligibility(clean)
+        # Complete vintages cannot silently omit unit-held source rows.
+        # Gate before resolving/upserting product IDs, fallbacks or publication.
+        require_complete_unit_coverage(unit_audit)
+        product_ids = self._product_ids()
+        self.check_schema(product_ids)
+        quality_metrics = self._quality_metrics(registry.run_id, product_ids)
         clean = self._extend_inputs_to_origin(
             clean, issue_origin, self.cfg.max_fill_days)
         series_count = clean.groupby(SERIES_KEY).ngroups
@@ -513,6 +506,7 @@ class PredictionWriter:
         return {"forecast_run_id": run_id, "model_run_id": registry.run_id,
                 "forecast_origin_date": issue_origin.date().isoformat(),
                 "series": series_count,
+                "unit_eligibility": unit_audit,
                 "model_series": model_count,
                 "fallback_series": len(fallbacks),
                 "fallback_details": fallbacks,
